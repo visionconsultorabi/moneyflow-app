@@ -5,7 +5,7 @@ echo ==============================================
 echo   SUBIENDO MONEYFLOW A PRODUCCION (VERCEL)
 echo ==============================================
 echo.
-"%LOCALAPPDATA%\Programs\MinGit\cmd\git.exe" push origin main
+"%ProgramFiles%\Git\cmd\git.exe" push origin main
 echo.
 echo ==============================================
 echo   PROCESO TERMINADO
