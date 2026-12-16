@@ -6,6 +6,9 @@ import type { Account, Transaction, MonthlyInstallment, SavingsGoal } from '../t
 import { Plus, ArrowRightLeft, AlertTriangle, Users } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext';
 import { getSharedExpenses, calculateBalances } from '../lib/sharedExpenses';
+import { processDueRecurring } from '../lib/recurring';
+import { parseDateString } from '../lib/dates';
+import { useQuickAdd } from '../context/QuickAddContext';
 
 
 function formatMoney(amount: number, currency = 'ARS') {
@@ -15,6 +18,7 @@ function formatMoney(amount: number, currency = 'ARS') {
 export function Dashboard() {
   const { user } = useAuth();
   const navigate = useNavigate();
+  const { openQuickAdd } = useQuickAdd();
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [currentMonthTxs, setCurrentMonthTxs] = useState<Transaction[]>([]);
@@ -22,6 +26,7 @@ export function Dashboard() {
   const [monthlyInstallments, setMonthlyInstallments] = useState<MonthlyInstallment[]>([]);
   const [savingsGoals, setSavingsGoals] = useState<SavingsGoal[]>([]);
   const [sharedBalances, setSharedBalances] = useState<{ total_i_owe: number; total_they_owe: number; net_balance: number; pendingCount: number }>({ total_i_owe: 0, total_they_owe: 0, net_balance: 0, pendingCount: 0 });
+  const [failedRecurring, setFailedRecurring] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const { privacyMode } = useTheme();
   const showBalances = privacyMode;
@@ -32,6 +37,11 @@ export function Dashboard() {
 
   async function loadData() {
     setLoading(true);
+
+    // Primero los recurrentes vencidos, para que los saldos y totales ya los incluyan
+    const recurring = await processDueRecurring(user!.id);
+    setFailedRecurring(recurring.failed);
+
     const now = new Date();
     const month = now.getMonth() + 1;
     const year = now.getFullYear();
@@ -59,49 +69,7 @@ export function Dashboard() {
       setCurrentMonthTxs((currentMonthTxsRes.data as any).filter((t: any) => !t.is_installment_purchase));
     }
     
-    // Check recurring transactions
-    await checkRecurringTransactions();
-    
     setLoading(false);
-  }
-
-  async function checkRecurringTransactions() {
-    const today = new Date().toISOString().split('T')[0];
-    const { data: pending } = await supabase
-      .from('recurring_transactions')
-      .select('*')
-      .eq('status', 'active')
-      .lte('next_occurrence', today);
-
-    if (pending && pending.length > 0) {
-      for (const rec of pending) {
-        // Create actual transaction
-        await supabase.from('transactions').insert({
-          user_id: user!.id,
-          account_id: rec.account_id,
-          type: rec.type,
-          amount: rec.amount,
-          category_id: rec.category_id,
-          description: rec.description,
-          transaction_date: rec.next_occurrence,
-          is_recurring: true,
-          recurring_id: rec.id
-        });
-
-        // Calculate next occurrence
-        const nextDate = new Date(rec.next_occurrence);
-        if (rec.frequency === 'monthly') nextDate.setMonth(nextDate.getMonth() + 1);
-        else if (rec.frequency === 'weekly') nextDate.setDate(nextDate.getDate() + 7);
-        else if (rec.frequency === 'yearly') nextDate.setFullYear(nextDate.getFullYear() + 1);
-        else if (rec.frequency === 'daily') nextDate.setDate(nextDate.getDate() + 1);
-
-        await supabase.from('recurring_transactions')
-          .update({ next_occurrence: nextDate.toISOString().split('T')[0] })
-          .eq('id', rec.id);
-      }
-      // Re-load data to show new transactions
-      loadData();
-    }
   }
 
   const bankAccounts = accounts.filter(a => a.account_type !== 'credit_card' && a.icon !== '🏪');
@@ -154,7 +122,11 @@ export function Dashboard() {
 
   // Generate Alerts
   const todayDate = new Date().getDate();
-  const alerts: { title: string, description: string, type: 'warning' | 'danger' }[] = [];
+  const alerts: { title: string, description: string, type: 'warning' | 'danger' }[] = failedRecurring.map(description => ({
+    title: description,
+    description: 'No se pudo registrar este recurrente. Se vuelve a intentar la próxima vez que abras el inicio.',
+    type: 'danger',
+  }));
 
   creditCards.forEach(card => {
     if (card.payment_due_day) {
@@ -188,7 +160,7 @@ export function Dashboard() {
           <p className="page-subtitle">Gestión de finanzas</p>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
-          <button className="btn btn-primary" onClick={() => navigate('/new-transaction')}>
+          <button className="btn btn-primary" onClick={() => openQuickAdd()}>
             <Plus size={18} /> Nuevo
           </button>
         </div>
@@ -389,7 +361,7 @@ export function Dashboard() {
             <ArrowRightLeft />
             <h3>Sin transacciones</h3>
             <p>Empezá registrando tu primer ingreso o gasto</p>
-            <button className="btn btn-primary" style={{ marginTop: 16 }} onClick={() => navigate('/new-transaction')}>
+            <button className="btn btn-primary" style={{ marginTop: 16 }} onClick={() => openQuickAdd()}>
               <Plus size={18} /> Nueva Transacción
             </button>
           </div>
@@ -400,7 +372,7 @@ export function Dashboard() {
                 <div className="transaction-info">
                   <div className="transaction-desc">{tx.description || tx.category?.name || 'Transacción'}</div>
                   <div className="transaction-category">
-                    {tx.category?.name || tx.type} · {new Date(tx.transaction_date).toLocaleDateString('es-AR', { day: 'numeric', month: 'short' })}
+                    {tx.category?.name || tx.type} · {parseDateString(tx.transaction_date).toLocaleDateString('es-AR', { day: 'numeric', month: 'short' })}
                   </div>
                   {tx.is_installment_purchase && (
                     <div className="transaction-installment-badge">💳 Cuotas</div>

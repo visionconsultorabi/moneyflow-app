@@ -2,27 +2,17 @@ import { useState, useEffect, type FormEvent } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../context/AuthContext';
-import type { Account, Category, CreditCardStatement, SplitType, PaidBy } from '../types/database';
-import { ArrowLeft, Users } from 'lucide-react';
+import type { Account, Category, CreditCardStatement } from '../types/database';
+import { ArrowLeft } from 'lucide-react';
 import { CompactSelector } from '../components/CompactSelector';
 import { MathInput } from '../components/MathInput';
-import {
-  addSharedExpense,
-  calculateSplitAmount,
-  getDefaultPersonName,
-  setDefaultPersonName,
-} from '../lib/sharedExpenses';
+import { SharedExpenseFields, type SharedFormValue } from '../components/SharedExpenseFields';
+import { today } from '../lib/dates';
+import { parseAmount } from '../lib/mathUtils';
+import { getDefaultPersonName } from '../lib/sharedExpenses';
+import { createTransaction, getFirstInstallmentMonth } from '../lib/transactions';
 
 const INSTALLMENT_OPTIONS = [1, 2, 3, 5, 6, 9, 12, 18, 24];
-
-const SPLIT_OPTIONS: { type: SplitType; label: string; desc: string }[] = [
-  { type: 'half', label: '1/2 (50%)', desc: 'Dividir en 2' },
-  { type: 'third', label: '1/3 (33%)', desc: 'Dividir en 3' },
-  { type: 'two_thirds', label: '2/3 (67%)', desc: '2 terceras partes' },
-  { type: 'full', label: '100%', desc: 'Total' },
-  { type: 'custom_amount', label: 'Monto Fijo', desc: 'Monto exacto $' },
-  { type: 'custom_percentage', label: '% Exacto', desc: 'Porcentaje %' },
-];
 
 export function NewTransaction() {
   const { user } = useAuth();
@@ -44,7 +34,7 @@ export function NewTransaction() {
     account_id: preselectedAccountId,
     category_id: '',
     description: '',
-    transaction_date: new Date().toISOString().split('T')[0],
+    transaction_date: today(),
     payment_method: 'debit' as 'cash' | 'debit' | 'credit' | 'transfer',
     to_account_id: '',
     // Installment fields
@@ -52,12 +42,13 @@ export function NewTransaction() {
     installment_count: 1,
     has_interest: false,
     interest_rate: '',
-    // Shared / Split fields
-    is_shared: false,
-    shared_paid_by: 'user' as PaidBy, // 'user' (Yo pagué) | 'other' (La otra persona pagó)
-    shared_person_name: getDefaultPersonName(),
-    shared_split_type: 'half' as SplitType,
-    shared_custom_value: '',
+  });
+  const [shared, setShared] = useState<SharedFormValue>({
+    enabled: false,
+    paid_by: 'user',
+    person_name: getDefaultPersonName(),
+    split_type: 'half',
+    custom_value: '',
   });
 
   useEffect(() => { if (user) loadData(); }, [user]);
@@ -129,189 +120,42 @@ export function NewTransaction() {
   const selectedCard = creditCards.find(c => c.id === form.credit_card_id);
   const selectedAccount = accounts.find(a => a.id === form.account_id) || selectedCard;
   const currency = selectedAccount?.currency || 'ARS';
-  const amount = parseFloat(form.amount) || 0;
+  const amount = parseAmount(form.amount);
   const rate = parseFloat(form.interest_rate) || 0;
-
-  // Calculate installment preview
-  let installmentAmount = 0;
-  let financingCost = 0;
-  if (isCreditCard && amount > 0 && form.installment_count > 0) {
-    if (form.has_interest && rate > 0) {
-      const monthlyRate = rate / 100 / 12;
-      const totalWithInterest = amount * Math.pow(1 + monthlyRate, form.installment_count);
-      installmentAmount = Math.ceil(totalWithInterest / form.installment_count);
-      financingCost = installmentAmount * form.installment_count - amount;
-    } else {
-      installmentAmount = Math.ceil(amount / form.installment_count);
-      financingCost = 0;
-    }
-  }
-
-  // Calculate shared preview
-  const numCustomShared = parseFloat(form.shared_custom_value) || 0;
-  const sharedPreview = calculateSplitAmount(amount, form.shared_split_type, numCustomShared);
-
-  function getFirstInstallmentMonthStr() {
-    const txDateStr = form.transaction_date;
-    const [year, month, day] = txDateStr.split('-').map(Number);
-    
-    // Check if we have a statement for this card
-    const cardStatements = statements.filter(s => s.credit_card_id === form.credit_card_id);
-    
-    // Find the statement that covers this transaction date or is the next one
-    const activeStatement = cardStatements
-      .sort((a, b) => a.close_date.localeCompare(b.close_date))
-      .find(s => s.close_date >= txDateStr);
-
-    if (activeStatement) {
-      return activeStatement.statement_month;
-    }
-
-    // Fallback to legacy logic
-    let targetYear = year;
-    let targetMonth = month; // 1-indexed
-
-    if (selectedCard?.billing_close_day) {
-      const closeDay = selectedCard.billing_close_day;
-      if (day > closeDay) {
-        targetMonth += 2;
-      } else {
-        targetMonth += 1;
-      }
-    } else {
-      targetMonth += 1;
-    }
-
-    if (targetMonth > 12) {
-      targetYear += Math.floor((targetMonth - 1) / 12);
-      targetMonth = ((targetMonth - 1) % 12) + 1;
-    }
-
-    return `${targetYear}-${targetMonth.toString().padStart(2, '0')}-01`;
-  }
+  const isShared = shared.enabled && form.type !== 'income';
+  // Si pagó la otra persona, el gasto no sale de mis cuentas
+  const iPaid = !isShared || shared.paid_by === 'user';
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!amount) return;
+    if (amount <= 0) return;
     setSaving(true);
 
     try {
       const accountId = isCreditCard ? form.credit_card_id : form.account_id;
-      const defaultDesc = form.description || (form.type === 'transfer' ? `Transferencia a ${accounts.find(a => a.id === form.to_account_id)?.name || 'Cuenta'}` : 'Gasto');
-      let createdTxId: string | null = null;
+      const defaultDesc = form.type === 'transfer'
+        ? `Transferencia a ${accounts.find(a => a.id === form.to_account_id)?.name || 'Cuenta'}`
+        : form.type === 'income' ? 'Ingreso' : 'Gasto';
 
-      // Check if user paid and standard transaction should be recorded
-      const shouldCreateStandardTx = !form.is_shared || form.shared_paid_by === 'user';
-
-      if (shouldCreateStandardTx) {
-        if (isCreditCard) {
-          // Create installment purchase
-          const firstMonthStr = getFirstInstallmentMonthStr();
-
-          // 1. Create installment plan first
-          const { data: planData, error: planError } = await supabase.from('installment_plans').insert({
-            user_id: user!.id,
-            credit_card_id: form.credit_card_id,
-            total_amount: amount,
-            installment_count: form.installment_count,
-            installment_amount: installmentAmount,
-            interest_rate: form.has_interest ? rate : 0,
-            financing_cost: financingCost,
-            first_installment_month: firstMonthStr,
-            description: defaultDesc,
-            category_id: form.category_id || null,
-            status: 'active',
-          }).select().single();
-
-          if (planError) throw planError;
-
-          // 2. Create N individual installments
-          const installments = [];
-          const [firstY, firstM] = firstMonthStr.split('-').map(Number);
-          for (let i = 0; i < form.installment_count; i++) {
-            let dueM = firstM + i;
-            let dueY = firstY;
-            if (dueM > 12) {
-              dueY += Math.floor((dueM - 1) / 12);
-              dueM = ((dueM - 1) % 12) + 1;
+      await createTransaction(user!.id, {
+        type: form.type,
+        amount,
+        account_id: accountId,
+        to_account_id: form.to_account_id,
+        category_id: form.category_id,
+        category_name: categories.find(c => c.id === form.category_id)?.name,
+        description: form.description || defaultDesc,
+        transaction_date: form.transaction_date,
+        payment_method: form.type === 'transfer' ? 'transfer' : form.payment_method,
+        card: isCreditCard
+          ? {
+              installment_count: form.installment_count,
+              interest_rate: form.has_interest ? rate : 0,
+              first_installment_month: getFirstInstallmentMonth(form.transaction_date, selectedCard, statements),
             }
-            const dueMonthStr = `${dueY}-${dueM.toString().padStart(2, '0')}-01`;
-            installments.push({
-              installment_plan_id: planData.id,
-              installment_number: i + 1,
-              amount: installmentAmount,
-              due_month: dueMonthStr,
-              status: 'pending',
-            });
-          }
-
-          const { error: instError } = await supabase.from('installments').insert(installments);
-          if (instError) throw instError;
-
-          // 3. Create main transaction
-          const { data: txData, error: txError } = await supabase.from('transactions').insert({
-            user_id: user!.id,
-            account_id: accountId,
-            type: form.type,
-            amount: amount,
-            category_id: form.type !== 'transfer' ? (form.category_id || null) : null,
-            description: defaultDesc,
-            transaction_date: form.transaction_date,
-            payment_method: form.type === 'transfer' ? 'transfer' : 'credit',
-            to_account_id: form.type === 'transfer' ? form.to_account_id : null,
-            is_installment_purchase: true,
-            installment_plan_id: planData.id,
-            notes: form.is_shared ? `Compartido con ${form.shared_person_name} (${sharedPreview.label})` : null,
-          }).select().single();
-
-          if (txError) throw txError;
-          createdTxId = txData.id;
-
-          // 4. Link transaction to plan
-          await supabase.from('installment_plans').update({ transaction_id: txData.id }).eq('id', planData.id);
-
-        } else {
-          // Simple transaction (no installments)
-          const { data: txData, error } = await supabase.from('transactions').insert({
-            user_id: user!.id,
-            account_id: accountId,
-            type: form.type,
-            amount: amount,
-            category_id: form.type !== 'transfer' ? (form.category_id || null) : null,
-            description: defaultDesc,
-            transaction_date: form.transaction_date,
-            payment_method: form.type === 'transfer' ? 'transfer' : form.payment_method,
-            to_account_id: form.type === 'transfer' ? form.to_account_id || null : null,
-            is_installment_purchase: false,
-            notes: form.is_shared ? `Compartido con ${form.shared_person_name} (${sharedPreview.label})` : null,
-          }).select().single();
-
-          if (error) throw error;
-          if (txData) createdTxId = txData.id;
-        }
-      }
-
-      // If Shared Expense is enabled, record to Shared Expenses Ledger
-      if (form.is_shared && user) {
-        setDefaultPersonName(form.shared_person_name);
-        const selectedCat = categories.find(c => c.id === form.category_id);
-        await addSharedExpense(user.id, {
-          transaction_id: createdTxId,
-          person_name: form.shared_person_name || 'Pareja',
-          paid_by: form.shared_paid_by,
-          original_amount: amount,
-          split_type: form.shared_split_type,
-          split_ratio: sharedPreview.splitRatio,
-          calculated_amount: sharedPreview.calculatedAmount,
-          description: defaultDesc,
-          date: form.transaction_date,
-          category_name: selectedCat?.name || null,
-          status: 'pending',
-          notes: form.shared_paid_by === 'other'
-            ? `Pagó ${form.shared_person_name} · Debo devolver ${new Intl.NumberFormat('es-AR', { style: 'currency', currency: 'ARS', minimumFractionDigits: 0 }).format(sharedPreview.calculatedAmount)}`
-            : `Pagué yo · Me debe reintegrar ${new Intl.NumberFormat('es-AR', { style: 'currency', currency: 'ARS', minimumFractionDigits: 0 }).format(sharedPreview.calculatedAmount)}`,
-        });
-      }
+          : undefined,
+        shared: isShared ? { ...shared, custom_value: parseFloat(shared.custom_value) || 0 } : null,
+      });
 
       navigate(-1);
     } catch (err) {
@@ -403,7 +247,7 @@ export function NewTransaction() {
           </div>
 
           {/* Payment Method Selector for Expenses */}
-          {form.type === 'expense' && (!form.is_shared || form.shared_paid_by === 'user') && (
+          {form.type === 'expense' && iPaid && (
             <div className="form-group" style={{ marginBottom: 0 }}>
               <label className="form-label">Método de Pago</label>
               <div className="tabs" style={{ padding: 2 }}>
@@ -450,7 +294,7 @@ export function NewTransaction() {
           )}
 
           {/* Account / Card Selector */}
-          {(!form.is_shared || form.shared_paid_by === 'user') && (
+          {iPaid && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 0 }}>
               {form.type === 'transfer' ? (
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
@@ -488,7 +332,7 @@ export function NewTransaction() {
           )}
 
           {/* Credit Card Installments */}
-          {isCreditCard && (!form.is_shared || form.shared_paid_by === 'user') && (
+          {isCreditCard && iPaid && (
             <div style={{ marginTop: -4 }}>
               <div className="form-group" style={{ marginBottom: 12 }}>
                 <label className="form-label">Cuotas</label>
@@ -550,153 +394,8 @@ export function NewTransaction() {
             />
           )}
 
-          {/* SHARED / SPLIT EXPENSE SECTION */}
           {(form.type === 'expense' || form.type === 'transfer') && (
-            <div
-              style={{
-                background: form.is_shared ? 'var(--bg-elevated)' : 'transparent',
-                border: `1px solid ${form.is_shared ? 'var(--primary-500)' : 'var(--border-default)'}`,
-                borderRadius: 'var(--radius-lg)',
-                padding: '12px 14px',
-                transition: 'all 0.2s ease',
-              }}
-            >
-              <label
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  cursor: 'pointer',
-                  userSelect: 'none',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <Users size={18} color={form.is_shared ? 'var(--primary)' : 'var(--text-muted)'} />
-                  <span style={{ fontWeight: 600, fontSize: 14 }}>
-                    Dividir / Gasto Compartido o Reintegro
-                  </span>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={form.is_shared}
-                  onChange={e => setForm({ ...form, is_shared: e.target.checked })}
-                  style={{ width: 18, height: 18, accentColor: 'var(--primary)' }}
-                />
-              </label>
-
-              {form.is_shared && (
-                <div style={{ marginTop: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
-                  {/* ¿Quién pagó? */}
-                  <div>
-                    <label className="form-label" style={{ fontSize: 12 }}>¿Quién realizó el pago?</label>
-                    <div className="tabs" style={{ padding: 2 }}>
-                      <button
-                        type="button"
-                        className={`tab ${form.shared_paid_by === 'user' ? 'active' : ''}`}
-                        onClick={() => setForm({ ...form, shared_paid_by: 'user' })}
-                        style={{
-                          background: form.shared_paid_by === 'user' ? 'var(--success)' : undefined,
-                          color: form.shared_paid_by === 'user' ? '#fff' : undefined,
-                          fontSize: 12,
-                        }}
-                      >
-                        💳 Yo pagué (Me debe reintegrar)
-                      </button>
-                      <button
-                        type="button"
-                        className={`tab ${form.shared_paid_by === 'other' ? 'active' : ''}`}
-                        onClick={() => setForm({ ...form, shared_paid_by: 'other' })}
-                        style={{
-                          background: form.shared_paid_by === 'other' ? 'var(--danger)' : undefined,
-                          color: form.shared_paid_by === 'other' ? '#fff' : undefined,
-                          fontSize: 12,
-                        }}
-                      >
-                        👤 La otra persona pagó (Debo devolver)
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Persona */}
-                  <div>
-                    <label className="form-label" style={{ fontSize: 12 }}>Persona / Compartido con</label>
-                    <input
-                      className="form-input"
-                      type="text"
-                      value={form.shared_person_name}
-                      onChange={e => setForm({ ...form, shared_person_name: e.target.value })}
-                      placeholder="Ej: Pareja, Lucas, Mamá..."
-                      required={form.is_shared}
-                    />
-                  </div>
-
-                  {/* División */}
-                  <div>
-                    <label className="form-label" style={{ fontSize: 12 }}>¿Cómo se divide / reintegra?</label>
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6 }}>
-                      {SPLIT_OPTIONS.map(opt => (
-                        <button
-                          key={opt.type}
-                          type="button"
-                          className={`btn ${form.shared_split_type === opt.type ? 'btn-primary' : 'btn-secondary'}`}
-                          onClick={() => setForm({ ...form, shared_split_type: opt.type })}
-                          style={{ padding: '6px 4px', fontSize: 11, textAlign: 'center', justifyContent: 'center' }}
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
-                    </div>
-
-                    {form.shared_split_type === 'custom_amount' && (
-                      <div style={{ marginTop: 8 }}>
-                        <MathInput
-                          className="form-input"
-                          value={form.shared_custom_value}
-                          onChange={e => setForm({ ...form, shared_custom_value: e.target.value })}
-                          placeholder="Monto exacto a computar ($)"
-                        />
-                      </div>
-                    )}
-
-                    {form.shared_split_type === 'custom_percentage' && (
-                      <div style={{ marginTop: 8 }}>
-                        <MathInput
-                          className="form-input"
-                          value={form.shared_custom_value}
-                          onChange={e => setForm({ ...form, shared_custom_value: e.target.value })}
-                          placeholder="Porcentaje exacto a computar (%)"
-                        />
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Real-time Calculation Badge */}
-                  {amount > 0 && (
-                    <div
-                      style={{
-                        padding: 10,
-                        borderRadius: 6,
-                        background: form.shared_paid_by === 'other' ? 'var(--danger-alpha)' : 'var(--success-alpha)',
-                        border: `1px solid ${form.shared_paid_by === 'other' ? 'var(--danger)' : 'var(--success)'}`,
-                        fontSize: 12,
-                      }}
-                    >
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <span>Monto a computar ({sharedPreview.label}):</span>
-                        <strong style={{ fontSize: 14, color: form.shared_paid_by === 'other' ? 'var(--danger)' : 'var(--success)' }}>
-                          {new Intl.NumberFormat('es-AR', { style: 'currency', currency: 'ARS', minimumFractionDigits: 0 }).format(sharedPreview.calculatedAmount)}
-                        </strong>
-                      </div>
-                      <div style={{ marginTop: 3, opacity: 0.9 }}>
-                        {form.shared_paid_by === 'other'
-                          ? `➕ Suma a lo que debes devolverle a ${form.shared_person_name || 'la otra persona'}.`
-                          : `➖ Resta de tu deuda / a tu favor con ${form.shared_person_name || 'la otra persona'}.`}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
+            <SharedExpenseFields value={shared} onChange={setShared} amount={amount} />
           )}
         </div>
 

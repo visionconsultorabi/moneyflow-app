@@ -25,6 +25,7 @@ import {
   Scale,
 } from 'lucide-react';
 import { MathInput } from '../components/MathInput';
+import { today } from '../lib/dates';
 
 const formatMoney = (amount: number) =>
   new Intl.NumberFormat('es-AR', { style: 'currency', currency: 'ARS', minimumFractionDigits: 0 }).format(amount);
@@ -62,7 +63,7 @@ export function SharedExpenses() {
     original_amount: '',
     split_type: 'half' as SplitType,
     custom_value: '',
-    date: new Date().toISOString().split('T')[0],
+    date: today(),
     category_name: '',
     notes: '',
     create_transaction: false,
@@ -140,7 +141,7 @@ export function SharedExpenses() {
       original_amount: '',
       split_type: 'half',
       custom_value: '',
-      date: new Date().toISOString().split('T')[0],
+      date: today(),
       category_name: '',
       notes: '',
       create_transaction: false,

@@ -3,10 +3,29 @@ import { Outlet, NavLink, useLocation } from 'react-router-dom';
 import { LayoutDashboard, CreditCard, Plus, PieChart, BarChart2, Settings, LogOut, Wallet, Target, RefreshCw, Menu, X, Sun, Moon, Eye, EyeOff, Users } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
+import { QuickAddProvider, useQuickAdd } from '../context/QuickAddContext';
 
 export function Layout() {
+  const location = useLocation();
+  const [refreshKey, setRefreshKey] = useState(0);
+
+  // Al guardar se vuelve a montar la página actual para que muestre los datos nuevos,
+  // salvo en el formulario completo, donde se perdería lo que se está escribiendo.
+  const handleSaved = () => {
+    if (location.pathname !== '/new-transaction') setRefreshKey(k => k + 1);
+  };
+
+  return (
+    <QuickAddProvider onSaved={handleSaved}>
+      <LayoutContent refreshKey={refreshKey} />
+    </QuickAddProvider>
+  );
+}
+
+function LayoutContent({ refreshKey }: { refreshKey: number }) {
   const { signOut } = useAuth();
   const { theme, toggleTheme, privacyMode, togglePrivacyMode } = useTheme();
+  const { openQuickAdd } = useQuickAdd();
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const location = useLocation();
 
@@ -35,6 +54,9 @@ export function Layout() {
           <span style={{ fontSize: 28 }}>💰</span>
           <h1>MoneyFlow</h1>
         </div>
+        <button className="btn btn-primary sidebar-add" onClick={() => openQuickAdd()}>
+          <Plus size={18} /> Nuevo movimiento
+        </button>
         <nav className="sidebar-nav">
           <NavLink to="/" end className={({ isActive }) => `sidebar-link ${isActive ? 'active' : ''}`}>
             <LayoutDashboard size={20} />
@@ -151,7 +173,7 @@ export function Layout() {
 
       {/* Main Content */}
       <main className="main-content">
-        <Outlet />
+        <Outlet key={refreshKey} />
       </main>
 
       {/* Mobile Bottom Nav */}
@@ -164,9 +186,9 @@ export function Layout() {
           <Wallet />
           <span>Cuentas</span>
         </NavLink>
-        <NavLink to="/new-transaction" className="bottom-nav-add">
+        <button type="button" className="bottom-nav-add" aria-label="Nuevo movimiento" onClick={() => openQuickAdd()}>
           <Plus />
-        </NavLink>
+        </button>
         <NavLink to="/cards" className={({ isActive }) => `bottom-nav-item ${isActive ? 'active' : ''}`}>
           <CreditCard />
           <span>Tarjetas</span>

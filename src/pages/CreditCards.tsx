@@ -5,6 +5,7 @@ import { useAuth } from '../context/AuthContext';
 import type { Account, InstallmentPlan, CreditCardStatement } from '../types/database';
 import { Plus, X, CreditCard, Edit2, CheckCircle } from 'lucide-react';
 import { MathInput } from '../components/MathInput';
+import { currentMonth as getCurrentMonth, today } from '../lib/dates';
 
 const formatMoney = (amount: number, currency = 'ARS') => new Intl.NumberFormat('es-AR', { style: 'currency', currency, minimumFractionDigits: 0 }).format(amount);
 
@@ -32,7 +33,7 @@ export function CreditCards() {
     linked_account_id: '', color: '#8B5CF6', currency: 'ARS',
   });
   const [statementForm, setStatementForm] = useState({
-    statement_month: new Date().toISOString().slice(0, 7), // YYYY-MM
+    statement_month: getCurrentMonth(), // YYYY-MM
     close_date: '',
     due_date: '',
     total_amount: '',
@@ -146,7 +147,7 @@ export function CreditCards() {
     if (!error) {
       setShowStatementForm(false);
       setStatementForm({
-        statement_month: new Date().toISOString().slice(0, 7),
+        statement_month: getCurrentMonth(),
         close_date: '',
         due_date: '',
         total_amount: '',
@@ -199,7 +200,7 @@ export function CreditCards() {
         type: 'transfer',
         amount: paidAmount,
         description: `Pago Tarjeta: ${selectedCard.name} (${paymentStatement.statement_month.slice(0, 7)})`,
-        transaction_date: new Date().toISOString().split('T')[0],
+        transaction_date: today(),
         payment_method: 'transfer',
       });
 
@@ -209,7 +210,7 @@ export function CreditCards() {
       const targetInstIds = Array.from(checkedInstallmentIds);
       if (targetInstIds.length > 0) {
         const { error: instError } = await supabase.from('installments')
-          .update({ status: 'paid', paid_date: new Date().toISOString().split('T')[0] })
+          .update({ status: 'paid', paid_date: today() })
           .in('id', targetInstIds);
         if (instError) throw instError;
       }
@@ -227,7 +228,7 @@ export function CreditCards() {
       const { error: stmtError } = await supabase.from('credit_card_statements').update({
         status: newStatus,
         paid_amount: (paymentStatement.paid_amount || 0) + paidAmount,
-        paid_date: new Date().toISOString().split('T')[0],
+        paid_date: today(),
       }).eq('id', paymentStatement.id);
 
       if (stmtError) throw stmtError;

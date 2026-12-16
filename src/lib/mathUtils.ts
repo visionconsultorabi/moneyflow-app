@@ -152,6 +152,19 @@ export function evaluateMathExpression(rawExpr: string): number | null {
   return Math.round((result + Number.EPSILON) * 100) / 100;
 }
 
+/**
+ * Interpreta un monto escrito a mano en formato argentino, con o sin cuenta:
+ * "1.500" → 1500, "1.500,50" → 1500.5, "1200+350" → 1550.
+ * Devuelve 0 si todavía no es un monto válido.
+ */
+export function parseAmount(raw: string): number {
+  const withoutThousands = raw.replace(
+    /(^|[^\d.,])([1-9]\d{0,2}(?:\.\d{3})+)(?![\d.])/g,
+    (_, before: string, num: string) => before + num.replace(/\./g, ''),
+  );
+  return evaluateMathExpression(withoutThousands) ?? 0;
+}
+
 export function hasMathOperation(val: string): boolean {
   if (!val || typeof val !== 'string') return false;
   return /[+\-*/xX%]/.test(val);

@@ -17,6 +17,8 @@ import {
   getDefaultPersonName,
   setDefaultPersonName,
 } from '../lib/sharedExpenses';
+import { parseDateString } from '../lib/dates';
+import { useQuickAdd } from '../context/QuickAddContext';
 
 const accountTypeLabels: Record<string, string> = {
   bank: 'Cuenta Bancaria',
@@ -43,6 +45,7 @@ export function Transactions() {
   const { privacyMode } = useTheme();
   const showBalances = privacyMode;
   const navigate = useNavigate();
+  const { openQuickAdd } = useQuickAdd();
   const { id: paramId } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
   const accountFilter = paramId || searchParams.get('account');
@@ -333,7 +336,7 @@ export function Transactions() {
           </button>
           <button
             className="btn btn-primary"
-            onClick={() => navigate(selectedAccount ? `/new-transaction?account=${selectedAccount.id}&type=expense` : '/new-transaction')}
+            onClick={() => openQuickAdd({ accountId: selectedAccount?.id })}
           >
             <Plus size={18} /> {selectedAccount ? 'Cargar Gasto' : 'Nueva'}
           </button>
@@ -437,7 +440,7 @@ export function Transactions() {
             <button
               className="btn btn-primary btn-sm"
               style={{ flex: 1, minWidth: 130, padding: '8px 14px' }}
-              onClick={() => navigate(`/new-transaction?account=${selectedAccount.id}&type=expense`)}
+              onClick={() => openQuickAdd({ accountId: selectedAccount.id })}
             >
               <Plus size={16} /> Cargar Gasto
             </button>
@@ -446,7 +449,7 @@ export function Transactions() {
               <button
                 className="btn btn-secondary btn-sm"
                 style={{ flex: 1, minWidth: 130, padding: '8px 14px' }}
-                onClick={() => navigate(`/new-transaction?account=${selectedAccount.id}&type=income`)}
+                onClick={() => openQuickAdd({ accountId: selectedAccount.id, type: 'income' })}
               >
                 <Plus size={16} /> Cargar Ingreso
               </button>
@@ -518,7 +521,7 @@ export function Transactions() {
                         </>
                       )}
                       {' · '}
-                      {new Date(tx.transaction_date).toLocaleDateString('es-AR', { day: '2-digit', month: 'short', year: 'numeric' })}
+                      {parseDateString(tx.transaction_date).toLocaleDateString('es-AR', { day: '2-digit', month: 'short', year: 'numeric' })}
                       {tx.payment_method === 'credit' && ' · Crédito'}
                     </div>
                     {tx.is_installment_purchase && tx.installment_plan && (

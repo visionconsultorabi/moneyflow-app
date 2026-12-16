@@ -4,6 +4,7 @@ import { useAuth } from '../context/AuthContext';
 import type { RecurringTransaction, Category, Account } from '../types/database';
 import { Plus, RefreshCw, X, Trash2 } from 'lucide-react';
 import { MathInput } from '../components/MathInput';
+import { today } from '../lib/dates';
 
 const formatMoney = (amount: number, currency = 'ARS') => new Intl.NumberFormat('es-AR', { style: 'currency', currency, minimumFractionDigits: 0 }).format(amount);
 
@@ -21,7 +22,7 @@ export function Recurring() {
     category_id: '',
     account_id: '',
     frequency: 'monthly' as any,
-    start_date: new Date().toISOString().split('T')[0]
+    start_date: today()
   });
 
   useEffect(() => { if (user) loadData(); }, [user]);
