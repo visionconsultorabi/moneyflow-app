@@ -8,6 +8,7 @@ import { Plus, Search, ArrowRightLeft, Trash2, X, Edit2, Download, Users, ArrowL
 import { CompactSelector } from '../components/CompactSelector';
 import { MathInput } from '../components/MathInput';
 import { exportAllDataToExcel } from '../lib/exportExcel';
+import { deleteCardPurchase } from '../lib/cards';
 import {
   getSharedExpenses,
   addSharedExpense,
@@ -265,8 +266,22 @@ export function Transactions() {
     loadTransactions();
   }
 
-  async function deleteTransaction(id: string) {
-    if (!confirm('¿Eliminar esta transacción?')) return;
+  async function deleteTransaction(tx: Transaction) {
+    const id = tx.id;
+    const planId = tx.installment_plan_id;
+    if (!confirm(planId ? '¿Eliminar esta compra con todas sus cuotas?' : '¿Eliminar esta transacción?')) return;
+
+    // Una compra con tarjeta se borra entera; si no, las cuotas quedan sueltas en Tarjetas
+    if (planId && user) {
+      try {
+        await deleteCardPurchase(user.id, planId);
+      } catch (err: any) {
+        alert('No se pudo borrar: ' + err.message + '.');
+      }
+      loadTransactions();
+      return;
+    }
+
     if (user) {
       try {
         const allShared = await getSharedExpenses(user.id);
@@ -278,7 +293,8 @@ export function Transactions() {
         console.warn('Could not delete linked shared expense', err);
       }
     }
-    await supabase.from('transactions').delete().eq('id', id);
+    const { error } = await supabase.from('transactions').delete().eq('id', id);
+    if (error) alert('No se pudo borrar: ' + error.message);
     loadTransactions();
   }
 
@@ -551,7 +567,7 @@ export function Transactions() {
                       <button onClick={() => startEdit(tx)} className="btn btn-ghost" style={{ padding: 4, minHeight: 'auto' }}>
                         <Edit2 size={14} color="var(--text-muted)" />
                       </button>
-                      <button onClick={() => deleteTransaction(tx.id)} className="btn btn-ghost" style={{ padding: 4, minHeight: 'auto' }}>
+                      <button onClick={() => deleteTransaction(tx)} className="btn btn-ghost" style={{ padding: 4, minHeight: 'auto' }}>
                         <Trash2 size={14} color="var(--text-muted)" />
                       </button>
                     </div>

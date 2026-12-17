@@ -3,10 +3,11 @@ import { useNavigate } from 'react-router-dom';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../context/AuthContext';
 import type { Account, InstallmentPlan, CreditCardStatement } from '../types/database';
-import { Plus, X, CreditCard, Edit2, CheckCircle, ChevronLeft, ChevronRight } from 'lucide-react';
+import { Plus, X, CreditCard, Edit2, CheckCircle, ChevronLeft, ChevronRight, Trash2, RotateCcw } from 'lucide-react';
 import { MathInput } from '../components/MathInput';
 import { currentMonth as getCurrentMonth, parseDateString, shiftMonths, today } from '../lib/dates';
 import { suggestStatementDates } from '../lib/statements';
+import { deleteCardPurchase, findStatementPayments, paymentDescription, undoStatementPayment } from '../lib/cards';
 
 const formatMoney = (amount: number, currency = 'ARS') => new Intl.NumberFormat('es-AR', { style: 'currency', currency, minimumFractionDigits: 0 }).format(amount);
 
@@ -29,6 +30,8 @@ export function CreditCards() {
   const [showPaymentModal, setShowPaymentModal] = useState(false);
   const [paymentStatement, setPaymentStatement] = useState<CreditCardStatement | null>(null);
   const [selectedSourceAccountId, setSelectedSourceAccountId] = useState('');
+  const [paymentDate, setPaymentDate] = useState(today());
+  const workingRef = useRef(false); // evita repetir un borrado con un doble toque
   const [checkedInstallmentIds, setCheckedInstallmentIds] = useState<Set<string>>(new Set());
 
   const [form, setForm] = useState({
@@ -62,8 +65,8 @@ export function CreditCards() {
 
   useEffect(() => { if (user) loadData(); }, [user]);
 
-  async function loadData() {
-    setLoading(true);
+  async function loadData(showSpinner = true) {
+    if (showSpinner) setLoading(true);
     const [cardsRes, plansRes, banksRes, statementsRes] = await Promise.all([
       supabase.from('accounts').select('*').eq('account_type', 'credit_card').eq('status', 'active').order('name'),
       supabase.from('installment_plans').select('*, installments(*)').order('created_at', { ascending: false }),
@@ -217,6 +220,7 @@ export function CreditCards() {
     setSelectedCard(card);
     setPaymentStatement(statement);
     setSelectedSourceAccountId(card.linked_account_id || bankAccounts[0]?.id || '');
+    setPaymentDate(today());
     
     // Filter pending installments for this card and statement month
     const insts = plans
@@ -228,7 +232,7 @@ export function CreditCards() {
   }
 
   async function handleConfirmPayment() {
-    if (!selectedCard || !paymentStatement || !selectedSourceAccountId) return;
+    if (!selectedCard || !paymentStatement || !selectedSourceAccountId || !paymentDate) return;
     
     const selectedInsts = plans
       .filter(p => p.credit_card_id === selectedCard.id)
@@ -252,8 +256,8 @@ export function CreditCards() {
         to_account_id: selectedCard.id,
         type: 'transfer',
         amount: paidAmount,
-        description: `Pago Tarjeta: ${selectedCard.name} (${paymentStatement.statement_month.slice(0, 7)})`,
-        transaction_date: today(),
+        description: paymentDescription(selectedCard.name, paymentStatement.statement_month),
+        transaction_date: paymentDate,
         payment_method: 'transfer',
       });
 
@@ -263,7 +267,7 @@ export function CreditCards() {
       const targetInstIds = Array.from(checkedInstallmentIds);
       if (targetInstIds.length > 0) {
         const { error: instError } = await supabase.from('installments')
-          .update({ status: 'paid', paid_date: today() })
+          .update({ status: 'paid', paid_date: paymentDate })
           .in('id', targetInstIds);
         if (instError) throw instError;
       }
@@ -281,7 +285,7 @@ export function CreditCards() {
       const { error: stmtError } = await supabase.from('credit_card_statements').update({
         status: newStatus,
         paid_amount: (paymentStatement.paid_amount || 0) + paidAmount,
-        paid_date: today(),
+        paid_date: paymentDate,
       }).eq('id', paymentStatement.id);
 
       if (stmtError) throw stmtError;
@@ -299,6 +303,48 @@ export function CreditCards() {
       alert('Error al registrar el pago: ' + err.message);
     } finally {
       loadData();
+    }
+  }
+
+  async function handleUndoPayment(card: Account, statement: CreditCardStatement) {
+    if (workingRef.current) return;
+    workingRef.current = true;
+    try {
+      const payments = await findStatementPayments(statement);
+      const month = formatMonth(statement.statement_month.slice(0, 7));
+      const detail = payments.length > 0
+        ? `Se ${payments.length === 1 ? 'borra este pago' : 'borran estos pagos'} y la plata vuelve a la cuenta:\n${payments
+            .map(p => `• ${formatMoney(Number(p.amount), p.account?.currency)} desde ${p.account?.name || 'otra cuenta'}, ${parseDateString(p.transaction_date).toLocaleDateString('es-AR')}`)
+            .join('\n')}`
+        : 'No encontré el movimiento del pago, así que el saldo de tus cuentas no va a cambiar.';
+      if (!confirm(`¿Deshacer el pago de ${card.name} de ${month}?\n\n${detail}\n\nLas cuotas de ese mes vuelven a quedar pendientes.`)) return;
+
+      setLoading(true);
+      await undoStatementPayment(statement, payments, plans);
+    } catch (err: any) {
+      console.error(err);
+      alert('No se completó: ' + err.message + '. Podés volver a intentarlo.');
+    } finally {
+      workingRef.current = false;
+      loadData();
+    }
+  }
+
+  async function handleDeletePurchase(card: Account, plan: InstallmentPlan) {
+    if (workingRef.current) return;
+    const count = plan.installments?.length || plan.installment_count;
+    const name = plan.description || 'Compra sin descripción';
+    if (!confirm(`¿Borrar "${name}" de ${card.name}?\n\nTotal: ${formatMoney(Number(plan.total_amount), card.currency)} en ${count} ${count === 1 ? 'cuota' : 'cuotas'}.\nSe borra el movimiento y ${count === 1 ? 'su cuota' : 'todas sus cuotas, también las de otros meses'}. No se puede deshacer.`)) return;
+
+    workingRef.current = true;
+    try {
+      await deleteCardPurchase(user!.id, plan.id);
+    } catch (err: any) {
+      console.error(err);
+      alert('No se pudo borrar: ' + err.message + '.');
+    } finally {
+      workingRef.current = false;
+      loadData(false); // sin spinner, para no perder el lugar en la lista
     }
   }
 
@@ -400,9 +446,16 @@ export function CreditCards() {
                 </div>
 
                 {statement ? (
-                  <button onClick={(e) => { e.stopPropagation(); openStatementEdit(card, statement); }} className="btn btn-ghost btn-block" style={{ height: 32, minHeight: 32, fontSize: 11, marginBottom: 12 }}>
-                    <Edit2 size={12} /> Corregir fechas
-                  </button>
+                  <div style={{ display: 'flex', justifyContent: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+                    <button onClick={(e) => { e.stopPropagation(); openStatementEdit(card, statement); }} className="btn btn-ghost" style={{ height: 32, minHeight: 32, fontSize: 11, padding: '0 12px' }}>
+                      <Edit2 size={12} /> Corregir fechas
+                    </button>
+                    {(statement.status === 'paid' || statement.status === 'partial') && (
+                      <button onClick={(e) => { e.stopPropagation(); handleUndoPayment(card, statement); }} className="btn btn-ghost" style={{ height: 32, minHeight: 32, fontSize: 11, padding: '0 12px' }}>
+                        <RotateCcw size={12} /> Deshacer pago
+                      </button>
+                    )}
+                  </div>
                 ) : (
                   <button onClick={(e) => { e.stopPropagation(); openStatementForm(card, selectedMonthStr.slice(0, 7)); }} className="btn btn-ghost btn-block" style={{ height: 32, minHeight: 32, fontSize: 11, marginBottom: 12, border: '1px dashed var(--border-strong)' }}>
                     <Plus size={12} /> Configurar fechas del mes
@@ -426,7 +479,13 @@ export function CreditCards() {
                           </div>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                             <span style={{ fontWeight: 600 }}>{formatMoney(Number(inst.amount), card.currency)}</span>
-                            {inst.status === 'paid' && <CheckCircle size={12} color="var(--success)" />}
+                            {inst.status === 'paid' ? (
+                              <CheckCircle size={12} color="var(--success)" style={{ margin: '0 10px' }} />
+                            ) : plan && (
+                              <button onClick={(e) => { e.stopPropagation(); handleDeletePurchase(card, plan); }} className="btn btn-ghost" aria-label={`Borrar ${plan.description || 'compra'}`} style={{ width: 32, height: 32, minHeight: 32, padding: 0 }}>
+                                <Trash2 size={14} color="var(--text-muted)" />
+                              </button>
+                            )}
                           </div>
                         </div>
                       );
@@ -647,6 +706,11 @@ export function CreditCards() {
               </select>
             </div>
 
+            <div className="form-group">
+              <label className="form-label">Fecha del pago</label>
+              <input className="form-input" type="date" value={paymentDate} onChange={e => setPaymentDate(e.target.value)} required />
+            </div>
+
             <div className="form-group" style={{ marginBottom: 20 }}>
               <label className="form-label" style={{ marginBottom: 8 }}>Consumos Pendientes del Mes</label>
               <div style={{ 
@@ -745,7 +809,7 @@ export function CreditCards() {
               <button 
                 className="btn btn-primary" 
                 onClick={handleConfirmPayment}
-                disabled={checkedInstallmentIds.size === 0 || !selectedSourceAccountId}
+                disabled={checkedInstallmentIds.size === 0 || !selectedSourceAccountId || !paymentDate}
                 style={{ height: 38, padding: '0 16px' }}
               >
                 Confirmar Pago
