@@ -1,13 +1,17 @@
-import { useState, useEffect, type FormEvent } from 'react';
+import { useState, useEffect, useRef, type FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../context/AuthContext';
 import type { Account, InstallmentPlan, CreditCardStatement } from '../types/database';
-import { Plus, X, CreditCard, Edit2, CheckCircle } from 'lucide-react';
+import { Plus, X, CreditCard, Edit2, CheckCircle, ChevronLeft, ChevronRight } from 'lucide-react';
 import { MathInput } from '../components/MathInput';
-import { currentMonth as getCurrentMonth, today } from '../lib/dates';
+import { currentMonth as getCurrentMonth, parseDateString, shiftMonths, today } from '../lib/dates';
+import { suggestStatementDates } from '../lib/statements';
 
 const formatMoney = (amount: number, currency = 'ARS') => new Intl.NumberFormat('es-AR', { style: 'currency', currency, minimumFractionDigits: 0 }).format(amount);
+
+const formatDay = (date: string) => parseDateString(date).toLocaleDateString('es-AR', { day: '2-digit', month: 'short' });
+const formatMonth = (month: string) => parseDateString(`${month}-01`).toLocaleDateString('es-AR', { month: 'long', year: 'numeric' });
 
 export function CreditCards() {
   const { user } = useAuth();
@@ -39,6 +43,10 @@ export function CreditCards() {
     total_amount: '',
     minimum_payment: '',
   });
+  const [editingStatement, setEditingStatement] = useState<CreditCardStatement | null>(null);
+  const [justPaidMonth, setJustPaidMonth] = useState<string | null>(null);
+  const [savingStatement, setSavingStatement] = useState(false);
+  const savingStatementRef = useRef(false); // bloquea el doble toque antes del re-render
   const [editingId, setEditingId] = useState<string | null>(null);
   const [currentMonth, setCurrentMonth] = useState(new Date().getMonth() + 1);
   const [currentYear, setCurrentYear] = useState(new Date().getFullYear());
@@ -132,32 +140,77 @@ export function CreditCards() {
 
   async function handleSaveStatement(e: FormEvent) {
     e.preventDefault();
-    if (!selectedCard) return;
+    if (!selectedCard || savingStatementRef.current) return;
+    if (statementForm.due_date < statementForm.close_date) {
+      alert('El vencimiento no puede ser anterior al cierre. Revisá las fechas.');
+      return;
+    }
 
-    const { error } = await supabase.from('credit_card_statements').insert({
-      credit_card_id: selectedCard.id,
-      statement_month: `${statementForm.statement_month}-01`,
+    const values = {
       close_date: statementForm.close_date,
       due_date: statementForm.due_date,
       total_amount: parseFloat(statementForm.total_amount) || 0,
       minimum_payment: parseFloat(statementForm.minimum_payment) || 0,
-      status: 'pending',
-    });
+    };
 
-    if (!error) {
-      setShowStatementForm(false);
-      setStatementForm({
-        statement_month: getCurrentMonth(),
-        close_date: '',
-        due_date: '',
-        total_amount: '',
-        minimum_payment: '',
-      });
-      loadData();
-    } else {
-      alert('Error al guardar el resumen: ' + error.message);
+    savingStatementRef.current = true;
+    setSavingStatement(true);
+    const { data, error } = editingStatement
+      ? await supabase.from('credit_card_statements').update(values).eq('id', editingStatement.id).select('id')
+      : await supabase.from('credit_card_statements').insert({
+          ...values,
+          credit_card_id: selectedCard.id,
+          statement_month: `${statementForm.statement_month}-01`,
+          status: 'pending',
+        }).select('id');
+    savingStatementRef.current = false;
+    setSavingStatement(false);
+
+    if (error || !data?.length) {
+      alert('Error al guardar el resumen: ' + (error?.message || 'no se guardó ningún cambio'));
       console.error(error);
+      return;
     }
+    // Mostrar el mes que se acaba de guardar
+    const [year, month] = statementForm.statement_month.split('-').map(Number);
+    setCurrentYear(year);
+    setCurrentMonth(month);
+    closeStatementForm();
+    loadData();
+  }
+
+  /** Abre el formulario para un mes nuevo (YYYY-MM), con las fechas ya sugeridas. */
+  function openStatementForm(card: Account, month: string, paidMonth: string | null = null) {
+    setStatementForm({
+      statement_month: month,
+      ...suggestStatementDates(card, month, statements),
+      total_amount: '',
+      minimum_payment: '',
+    });
+    setEditingStatement(null);
+    setJustPaidMonth(paidMonth);
+    setSelectedCard(card);
+    setShowStatementForm(true);
+  }
+
+  function openStatementEdit(card: Account, statement: CreditCardStatement) {
+    setStatementForm({
+      statement_month: statement.statement_month.slice(0, 7),
+      close_date: statement.close_date,
+      due_date: statement.due_date,
+      total_amount: Number(statement.total_amount) ? String(statement.total_amount) : '',
+      minimum_payment: Number(statement.minimum_payment) ? String(statement.minimum_payment) : '',
+    });
+    setEditingStatement(statement);
+    setJustPaidMonth(null);
+    setSelectedCard(card);
+    setShowStatementForm(true);
+  }
+
+  function closeStatementForm() {
+    setShowStatementForm(false);
+    setEditingStatement(null);
+    setJustPaidMonth(null);
   }
 
   function openPaymentModal(card: Account, statement: CreditCardStatement) {
@@ -233,7 +286,14 @@ export function CreditCards() {
 
       if (stmtError) throw stmtError;
 
-      alert('Pago registrado correctamente');
+      // 5. Offer to set up next month's statement once this one is settled
+      const nextMonth = shiftMonths(paymentStatement.statement_month, 1);
+      const nextExists = statements.some(s => s.credit_card_id === selectedCard.id && s.statement_month === nextMonth);
+      if (newStatus === 'paid' && !nextExists) {
+        openStatementForm(selectedCard, nextMonth.slice(0, 7), paymentStatement.statement_month.slice(0, 7));
+      } else {
+        alert('Pago registrado correctamente');
+      }
     } catch (err: any) {
       console.error(err);
       alert('Error al registrar el pago: ' + err.message);
@@ -253,15 +313,6 @@ export function CreditCards() {
   }
 
 
-  const openStatementForm = (card: Account) => {
-    setStatementForm(prev => ({
-      ...prev,
-      statement_month: `${currentYear}-${currentMonth.toString().padStart(2, '0')}`
-    }));
-    setSelectedCard(card);
-    setShowStatementForm(true);
-  };
-
   return (
     <div>
       <div className="page-header" style={{ marginBottom: 12 }}>
@@ -276,16 +327,16 @@ export function CreditCards() {
 
       {/* Month Navigator */}
       <div className="card" style={{ padding: '8px 16px', marginBottom: 20, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <button className="btn btn-ghost btn-icon" onClick={() => navigateMonth(-1)} style={{ width: 32, height: 32 }}>
-          <Edit2 size={16} style={{ transform: 'rotate(180deg)' }} />
+        <button className="btn btn-ghost btn-icon" onClick={() => navigateMonth(-1)} aria-label="Mes anterior" style={{ width: 40, height: 40 }}>
+          <ChevronLeft size={20} />
         </button>
         <div style={{ textAlign: 'center' }}>
           <div style={{ fontSize: 16, fontWeight: 700, textTransform: 'capitalize' }}>
             {new Date(currentYear, currentMonth - 1).toLocaleDateString('es-AR', { month: 'long', year: 'numeric' })}
           </div>
         </div>
-        <button className="btn btn-ghost btn-icon" onClick={() => navigateMonth(1)} style={{ width: 32, height: 32 }}>
-          <Edit2 size={16} />
+        <button className="btn btn-ghost btn-icon" onClick={() => navigateMonth(1)} aria-label="Mes siguiente" style={{ width: 40, height: 40 }}>
+          <ChevronRight size={20} />
         </button>
       </div>
 
@@ -337,19 +388,23 @@ export function CreditCards() {
                   <div style={{ padding: '6px 10px', background: 'var(--bg-elevated)', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)' }}>
                     <div style={{ fontSize: 9, color: 'var(--text-muted)', fontWeight: 600 }}>CIERRE</div>
                     <div style={{ fontSize: 12, fontWeight: 500 }}>
-                      {statement ? new Date(statement.close_date).toLocaleDateString('es-AR', { day: '2-digit', month: 'short' }) : '---'}
+                      {statement ? formatDay(statement.close_date) : '---'}
                     </div>
                   </div>
                   <div style={{ padding: '6px 10px', background: 'var(--bg-elevated)', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)' }}>
                     <div style={{ fontSize: 9, color: 'var(--text-muted)', fontWeight: 600 }}>VENCIMIENTO</div>
                     <div style={{ fontSize: 12, fontWeight: 500, color: statement && statement.status !== 'paid' ? 'var(--danger)' : 'inherit' }}>
-                      {statement ? new Date(statement.due_date).toLocaleDateString('es-AR', { day: '2-digit', month: 'short' }) : '---'}
+                      {statement ? formatDay(statement.due_date) : '---'}
                     </div>
                   </div>
                 </div>
 
-                {!statement && (
-                  <button onClick={(e) => { e.stopPropagation(); openStatementForm(card); }} className="btn btn-ghost btn-block" style={{ height: 32, minHeight: 32, fontSize: 11, marginBottom: 12, border: '1px dashed var(--border-strong)' }}>
+                {statement ? (
+                  <button onClick={(e) => { e.stopPropagation(); openStatementEdit(card, statement); }} className="btn btn-ghost btn-block" style={{ height: 32, minHeight: 32, fontSize: 11, marginBottom: 12 }}>
+                    <Edit2 size={12} /> Corregir fechas
+                  </button>
+                ) : (
+                  <button onClick={(e) => { e.stopPropagation(); openStatementForm(card, selectedMonthStr.slice(0, 7)); }} className="btn btn-ghost btn-block" style={{ height: 32, minHeight: 32, fontSize: 11, marginBottom: 12, border: '1px dashed var(--border-strong)' }}>
                     <Plus size={12} /> Configurar fechas del mes
                   </button>
                 )}
@@ -515,21 +570,25 @@ export function CreditCards() {
 
       {/* New Statement Modal */}
       {showStatementForm && selectedCard && (
-        <div className="modal-overlay" onClick={() => setShowStatementForm(false)}>
+        <div className="modal-overlay" onClick={closeStatementForm}>
           <div className="modal-content" onClick={e => e.stopPropagation()}>
             <div className="modal-handle" />
             <div className="modal-header">
-              <h2 className="modal-title">Configurar Fechas - {selectedCard.name}</h2>
-              <button className="modal-close" onClick={() => setShowStatementForm(false)}><X size={18} /></button>
+              <h2 className="modal-title">{editingStatement ? 'Corregir fechas' : 'Configurar fechas'} - {selectedCard.name}</h2>
+              <button className="modal-close" onClick={closeStatementForm}><X size={18} /></button>
             </div>
             <div style={{ padding: '0 4px 16px', fontSize: 12, color: 'var(--text-secondary)' }}>
-              Estás configurando el ciclo para <b>{new Date(currentYear, currentMonth - 1).toLocaleDateString('es-AR', { month: 'long', year: 'numeric' })}</b>.
+              {justPaidMonth && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8, color: 'var(--success)', fontWeight: 600 }}>
+                  <CheckCircle size={14} /> Pago de {formatMonth(justPaidMonth)} registrado
+                </div>
+              )}
+              {justPaidMonth ? 'Dejá listo el resumen de ' : 'Resumen de '}<b>{formatMonth(statementForm.statement_month)}</b>.{' '}
+              {editingStatement
+                ? 'Las compras ya cargadas no cambian de mes.'
+                : 'Las fechas son sugeridas: comparalas con las de tu banco.'}
             </div>
             <form onSubmit={handleSaveStatement}>
-              <div className="form-group" style={{ display: 'none' }}>
-                <label className="form-label">Mes del Resumen</label>
-                <input className="form-input" type="month" value={statementForm.statement_month} readOnly />
-              </div>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
                 <div className="form-group">
                   <label className="form-label">Fecha de Cierre</label>
@@ -541,14 +600,19 @@ export function CreditCards() {
                 </div>
               </div>
               <div className="form-group">
-                <label className="form-label">Monto Total</label>
-                <MathInput className="form-input" value={statementForm.total_amount} onChange={e => setStatementForm({...statementForm, total_amount: e.target.value})} placeholder="0.00" required />
+                <label className="form-label">Monto Total (opcional)</label>
+                <MathInput className="form-input" value={statementForm.total_amount} onChange={e => setStatementForm({...statementForm, total_amount: e.target.value})} placeholder="0.00" />
               </div>
               <div className="form-group">
-                <label className="form-label">Pago Mínimo</label>
+                <label className="form-label">Pago Mínimo (opcional)</label>
                 <MathInput className="form-input" value={statementForm.minimum_payment} onChange={e => setStatementForm({...statementForm, minimum_payment: e.target.value})} placeholder="0.00" />
               </div>
-              <button type="submit" className="btn btn-primary btn-block btn-lg">Guardar Resumen</button>
+              <button type="submit" className="btn btn-primary btn-block btn-lg" disabled={savingStatement}>
+                {savingStatement ? 'Guardando...' : editingStatement ? 'Guardar cambios' : 'Guardar Resumen'}
+              </button>
+              {justPaidMonth && (
+                <button type="button" className="btn btn-ghost btn-block" style={{ marginTop: 8 }} onClick={closeStatementForm}>Ahora no</button>
+              )}
             </form>
           </div>
         </div>

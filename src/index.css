@@ -262,6 +262,11 @@ body {
   transition: all var(--transition-fast);
 }
 
+/* .btn suma un relleno lateral que deja sin ancho al icono */
+.btn.btn-icon {
+  padding: 0;
+}
+
 .btn-icon:active {
   transform: scale(0.92);
   background: var(--bg-card-hover);

@@ -45,3 +45,10 @@ export function nextOccurrence(current: string, frequency: Frequency, anchor: st
   const lastDay = new Date(targetYear, targetMonth + 1, 0).getDate();
   return toDateString(new Date(targetYear, targetMonth, Math.min(anchorDay, lastDay)));
 }
+
+/** Desplaza una fecha (YYYY-MM-DD) en meses; si el día no existe, usa el último del mes. */
+export function shiftMonths(date: string, months: number): string {
+  const [y, m, d] = date.slice(0, 10).split('-').map(Number);
+  const lastDay = new Date(y, m + months, 0).getDate();
+  return toDateString(new Date(y, m - 1 + months, Math.min(d, lastDay)));
+}
