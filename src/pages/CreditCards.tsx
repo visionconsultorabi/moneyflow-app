@@ -279,7 +279,8 @@ export function CreditCards() {
       
       const pendingRemaining = allInstsForMonth.filter(i => i.status === 'pending' && !checkedInstallmentIds.has(i.id));
       
-      const newStatus = pendingRemaining.length === 0 ? 'paid' : 'partial';
+      // La base solo admite 'pending' o 'paid': un pago parcial sigue pendiente, con su paid_amount
+      const newStatus = pendingRemaining.length === 0 ? 'paid' : 'pending';
 
       // 4. Update statement status
       const { error: stmtError } = await supabase.from('credit_card_statements').update({
@@ -450,7 +451,7 @@ export function CreditCards() {
                     <button onClick={(e) => { e.stopPropagation(); openStatementEdit(card, statement); }} className="btn btn-ghost" style={{ height: 32, minHeight: 32, fontSize: 11, padding: '0 12px' }}>
                       <Edit2 size={12} /> Corregir fechas
                     </button>
-                    {(statement.status === 'paid' || statement.status === 'partial') && (
+                    {(statement.status === 'paid' || Number(statement.paid_amount) > 0 || cardInstallments.some(i => i.status === 'paid')) && (
                       <button onClick={(e) => { e.stopPropagation(); handleUndoPayment(card, statement); }} className="btn btn-ghost" style={{ height: 32, minHeight: 32, fontSize: 11, padding: '0 12px' }}>
                         <RotateCcw size={12} /> Deshacer pago
                       </button>
