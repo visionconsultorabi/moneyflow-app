@@ -60,8 +60,11 @@ export async function undoStatementPayment(
 }
 
 /**
- * Borra una compra con tarjeta completa: cuotas, movimiento, gasto compartido y plan.
+ * Borra una compra con tarjeta completa: plan, cuotas, movimiento y gasto compartido.
  * Borrar solo el movimiento dejaría las cuotas sueltas en la tarjeta.
+ *
+ * Empieza por el plan: la base no deja borrar cuotas sueltas, pero las elimina junto con
+ * su plan. Si no se puede borrar el plan, no cambia nada más.
  */
 export async function deleteCardPurchase(userId: string, planId: string): Promise<void> {
   const { data: installments, error: readError } = await supabase
@@ -76,27 +79,29 @@ export async function deleteCardPurchase(userId: string, planId: string): Promis
   if (txReadError) throw txReadError;
   const txIds = (txs || []).map(t => t.id as string);
 
-  if (installments?.length) {
-    const { data, error } = await supabase
-      .from('installments').delete().eq('installment_plan_id', planId).select('id');
-    if (error) throw error;
-    if (data?.length !== installments.length) throw new Error('no se pudieron borrar las cuotas');
-  }
+  const deletePlan = () => supabase.from('installment_plans').delete().eq('id', planId).select('id');
+  let result = await deletePlan();
 
-  // El plan y el movimiento se apuntan entre sí: hay que soltar uno antes de borrar
-  const { error: unlinkError } = await supabase
-    .from('installment_plans').update({ transaction_id: null }).eq('id', planId);
-  if (unlinkError) throw unlinkError;
+  // 23503: el movimiento todavía apunta al plan. Se suelta, y se vuelve a unir si falla
+  if (result.error?.code === '23503' && txIds.length > 0) {
+    const { error: unlinkError } = await supabase
+      .from('transactions').update({ installment_plan_id: null }).in('id', txIds);
+    if (unlinkError) throw unlinkError;
+    result = await deletePlan();
+    if (result.error || !result.data?.length) {
+      await supabase.from('transactions').update({ installment_plan_id: planId }).in('id', txIds);
+    }
+  }
+  if (result.error) throw result.error;
+  if (!result.data?.length) throw new Error('la base de datos no permitió borrar la compra');
 
   if (txIds.length > 0) {
-    const linked = (await getSharedExpenses(userId)).filter(s => s.transaction_id && txIds.includes(s.transaction_id));
+    const linked = (await getSharedExpenses(userId)).filter(e => e.transaction_id && txIds.includes(e.transaction_id));
     for (const shared of linked) await deleteSharedExpense(userId, shared.id);
 
-    const { data, error } = await supabase.from('transactions').delete().in('id', txIds).select('id');
+    const { error } = await supabase.from('transactions').delete().in('id', txIds);
     if (error) throw error;
-    if (data?.length !== txIds.length) throw new Error('no se pudo borrar el movimiento');
+    const { data: left } = await supabase.from('transactions').select('id').in('id', txIds);
+    if (left?.length) throw new Error('se quitó de la tarjeta, pero el movimiento sigue en Transacciones: borralo desde ahí');
   }
-
-  const { error: planError } = await supabase.from('installment_plans').delete().eq('id', planId);
-  if (planError) throw planError;
 }
